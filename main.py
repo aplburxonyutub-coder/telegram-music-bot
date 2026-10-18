@@ -4,6 +4,9 @@ Telegram musiqa boti (aiogram 3.x) — Railway uchun to'liq moslashtirilgan vers
 - YouTube Shorts / Reels / TikTok / Voice -> FFmpeg -> Shazam -> 10 talik variantlar
 - Qidiruv tartibi: avval YouTube; u bloklansa yoki kam natija bersa — SoundCloud (avto-fallback)
 - Zaxira faqat AYNAN SHU qo'shiqning boshqa manbadagi nusxasidan olinadi (boshqa qo'shiq yuborilmaydi)
+- Yuklash zanjiri: YouTube > SoundCloud > Telegram kanallari (userbot; TG_* sozlanmasa o'chiq)
+- Userbot session olish: `python bot.py --make-session` (bir marta, o'z kompyuteringizda)
+- /stat faqat ADMIN_ID uchun ishlaydi va faqat admin menyusida ko'rinadi
 - Slowed, Bass, 8D audio effektlar (FFmpeg) — ovoz balandligi (LUFS) asl trekka tenglashtiriladi
 - Qo'shiq matni (LRCLIB + Gemini AI), Pleylist (/my), Top (/top), Statistika (/stat)
 
@@ -36,6 +39,25 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+
+def _make_session_cli() -> None:
+    """Userbot uchun TG_SESSION matnini olish: `python bot.py --make-session` (BIR MARTA, o'z kompyuteringizda).
+    Faqat `pip install telethon python-dotenv` kerak, BOT_TOKEN shart emas. ALOHIDA (ikkinchi) akkauntdan foydalaning."""
+    from telethon import TelegramClient as _Client
+    from telethon.sessions import StringSession as _Session
+
+    api_id = int(input("TG_API_ID (my.telegram.org): ").strip())
+    api_hash = input("TG_API_HASH: ").strip()
+    with _Client(_Session(), api_id, api_hash) as client:  # telefon raqam va kodni so'raydi
+        print("\n=== TG_SESSION (shuni to'liq nusxalang, hech kimga bermang) ===\n")
+        print(client.session.save())
+        print("\n================================================================")
+
+
+if "--make-session" in __import__("sys").argv:
+    _make_session_cli()
+    raise SystemExit(0)
+
 from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.exceptions import (
@@ -47,6 +69,7 @@ from aiogram.exceptions import (
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
     BotCommand,
+    BotCommandScopeChat,
     CallbackQuery,
     FSInputFile,
     InlineKeyboardButton,
@@ -65,6 +88,14 @@ try:
     from google import genai
 except ImportError:
     genai = None
+
+try:  # Telegram kanallaridan zaxira (3-bosqich). telethon yo'q bo'lsa ham bot ishlayveradi
+    from telethon import TelegramClient
+    from telethon.errors import FloodWaitError
+    from telethon.sessions import StringSession
+    from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeFilename, InputMessagesFilterMusic
+except ImportError:
+    TelegramClient = None
 
 # ==================== SOZLAMALAR ====================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
@@ -1315,6 +1346,166 @@ async def cb_check_subs(callback: CallbackQuery):
             await bot.send_message(callback.message.chat.id, WELCOME_TEXT, parse_mode="HTML")
 
 
+# ==================== TELEGRAM USERBOT (3-BOSQICH: YOUTUBE > SOUNDCLOUD > TELEGRAM) ====================
+# Ommaviy Telegram kanallaridagi audio fayllardan AYNAN SHU qo'shiqni topib yuklaydi.
+# Railway Variables:
+#   TG_API_ID, TG_API_HASH - https://my.telegram.org dan
+#   TG_SESSION             - `python bot.py --make-session` chiqargan uzun matn
+#   TG_CHANNELS            - (ixtiyoriy) ishonchli musiqa kanallari: kanal1,kanal2 (avval shularda qidiriladi)
+# MUHIM: userbot uchun ASOSIY raqamingizni ishlatmang. Sozlanmagan bo'lsa bu qism jim o'chiq turadi.
+TG_API_ID = int(os.getenv("TG_API_ID", "0") or 0)
+TG_API_HASH = os.getenv("TG_API_HASH", "")
+TG_SESSION = os.getenv("TG_SESSION", "")
+TG_CHANNELS = [c.strip().lstrip("@") for c in os.getenv("TG_CHANNELS", "").split(",") if c.strip()]
+
+TG_MIN_INTERVAL_SEC = 2.0     # so'rovlar orasidagi minimal pauza (FloodWait'dan saqlanish)
+TG_MAX_FLOOD_WAIT_SEC = 30    # bundan uzoq FloodWait bo'lsa kutib o'tirmaymiz, userbot vaqtincha o'chadi
+TG_DOWNLOAD_TIMEOUT_SEC = 120
+TG_SEARCH_LIMIT = 15          # har bir qidiruvda ko'riladigan xabarlar soni
+TG_MIN_SCORE = 0.6            # nomzod "aynan shu qo'shiq" hisoblanishi uchun minimal ball
+
+_tg_client = None
+_tg_lock = asyncio.Lock()     # userbot bir vaqtda bitta so'rovni bajaradi
+_tg_last_call = 0.0
+_tg_blocked_until = 0.0
+
+
+def tg_is_enabled() -> bool:
+    """Sozlamalar to'liq, client ulangan va FloodWait cooldown'da emas bo'lsagina True."""
+    return _tg_client is not None and time.monotonic() >= _tg_blocked_until
+
+
+async def tg_start() -> bool:
+    """Userbotni ulaydi. Sozlanmagan yoki xato bo'lsa False (bot baribir ishlayveradi)."""
+    global _tg_client
+    if TelegramClient is None:
+        log.info("Telethon o'rnatilmagan, Telegram zaxirasi o'chiq.")
+        return False
+    if not (TG_API_ID and TG_API_HASH and TG_SESSION):
+        log.info("TG_API_ID / TG_API_HASH / TG_SESSION berilmagan, Telegram zaxirasi o'chiq.")
+        return False
+    try:
+        client = TelegramClient(StringSession(TG_SESSION), TG_API_ID, TG_API_HASH)
+        await client.connect()
+        if not await client.is_user_authorized():
+            log.warning("Userbot session yaroqsiz (qayta session oling), Telegram zaxirasi o'chiq.")
+            await client.disconnect()
+            return False
+        me = await client.get_me()
+        _tg_client = client
+        log.info("Telegram userbot ulandi: %s (kanallar: %s)", getattr(me, "username", None) or me.id, TG_CHANNELS or "global")
+        return True
+    except Exception as e:
+        log.warning("Userbotni ishga tushirib bo'lmadi: %s", e)
+        return False
+
+
+async def tg_stop() -> None:
+    global _tg_client
+    if _tg_client is not None:
+        try:
+            await _tg_client.disconnect()
+        except Exception:
+            pass
+        _tg_client = None
+
+
+def _tg_candidate_from_message(msg) -> dict | None:
+    """Xabardagi audio fayldan {performer, title, duration, size} chiqaradi (ovozli xabar va nomsiz fayllar o'tmaydi)."""
+    doc = getattr(msg, "document", None)
+    if doc is None:
+        return None
+    performer = title = filename = ""
+    duration = 0
+    for attr in doc.attributes or []:
+        if isinstance(attr, DocumentAttributeAudio):
+            if attr.voice:
+                return None
+            performer = attr.performer or ""
+            title = attr.title or ""
+            duration = int(attr.duration or 0)
+        elif isinstance(attr, DocumentAttributeFilename):
+            filename = attr.file_name or ""
+    if not title:
+        stem = re.sub(r"\.\w{2,4}$", "", filename)
+        if " - " in stem:
+            performer, title = [s.strip() for s in stem.split(" - ", 1)]
+        else:
+            title = stem
+    if not title:
+        return None
+    return {"performer": performer, "title": title, "duration": duration, "size": int(doc.size or 0)}
+
+
+async def _tg_collect(entity, query: str) -> list:
+    """entity=None bo'lsa Telegram'ning global audio qidiruvi, aks holda shu kanal ichida."""
+    global _tg_last_call
+    wait = TG_MIN_INTERVAL_SEC - (time.monotonic() - _tg_last_call)
+    if wait > 0:
+        await asyncio.sleep(wait)
+    _tg_last_call = time.monotonic()
+    found = []
+    async for msg in _tg_client.iter_messages(entity, search=query, filter=InputMessagesFilterMusic(), limit=TG_SEARCH_LIMIT):
+        found.append(msg)
+    return found
+
+
+async def tg_find_and_download(query: str, item: dict, max_size: int) -> tuple[str, dict] | None:
+    """`item` qo'shig'ining Telegramdagi AYNAN SHU nusxasini topib vaqtincha papkaga yuklaydi.
+    Qaytaradi: (fayl yo'li, {"title","performer","duration"}) yoki None. Papkani chaqiruvchi o'chiradi."""
+    global _tg_blocked_until
+    if not tg_is_enabled() or not query.strip():
+        return None
+
+    async with _tg_lock:
+        for src in list(TG_CHANNELS) + [None]:  # avval ishonchli kanallar, oxirida global qidiruv
+            try:
+                messages = await _tg_collect(src, query)
+            except FloodWaitError as e:
+                if e.seconds > TG_MAX_FLOOD_WAIT_SEC:
+                    _tg_blocked_until = time.monotonic() + e.seconds
+                    log.warning("Telegram FloodWait %ss, userbot vaqtincha o'chirildi.", e.seconds)
+                    return None
+                await asyncio.sleep(e.seconds + 1)
+                continue
+            except Exception as e:
+                log.warning("Telegram qidiruv xatosi (%s): %s", src or "global", e)
+                continue
+
+            best = best_cand = None
+            best_score = 0.0
+            for msg in messages:
+                cand = _tg_candidate_from_message(msg)
+                if not cand or cand["size"] > max_size:
+                    continue
+                score = same_track_score(item, cand)  # remiks/kaver/boshqa davomiylik 0 beradi
+                if score > best_score:
+                    best, best_cand, best_score = msg, cand, score
+            if best is None or best_score < TG_MIN_SCORE:
+                continue
+
+            outdir = tempfile.mkdtemp(prefix="tgbot_")
+            try:
+                path = await asyncio.wait_for(_tg_client.download_media(best, file=outdir + os.sep), timeout=TG_DOWNLOAD_TIMEOUT_SEC)
+            except FloodWaitError as e:
+                log.warning("Telegram yuklashda FloodWait %ss", e.seconds)
+                if e.seconds > TG_MAX_FLOOD_WAIT_SEC:
+                    _tg_blocked_until = time.monotonic() + e.seconds
+                shutil.rmtree(outdir, ignore_errors=True)
+                return None
+            except Exception as e:
+                log.warning("Telegramdan yuklab bo'lmadi: %s", e)
+                shutil.rmtree(outdir, ignore_errors=True)
+                continue
+            if not path or not os.path.isfile(path) or os.path.getsize(path) < 1024:
+                shutil.rmtree(outdir, ignore_errors=True)
+                continue
+            log.info("manba=telegram (%s) topildi: %s - %s (ball %.2f)", src or "global",
+                     best_cand["performer"], best_cand["title"], best_score)
+            return path, {"title": best_cand["title"], "performer": best_cand["performer"], "duration": best_cand["duration"]}
+    return None
+
+
 # ==================== TREK YUBORISH ====================
 def resolve_meta(item: dict, info: dict) -> tuple[str, str, int]:
     performer = item.get("performer")
@@ -1398,6 +1589,31 @@ async def search_same_track_elsewhere(item: dict) -> list[dict]:
     return pick_same_track_alts(item, found)
 
 
+async def try_telegram_source(chat_id: int, item: dict) -> bool:
+    """3-BOSQICH: YouTube va SoundCloud ikkalasi yiqilganda Telegram kanallaridan AYNAN SHU qo'shiqni topadi.
+    Havola orqali kelgan (nomi noma'lum) treklar uchun ishlamaydi. True — foydalanuvchiga yuborildi."""
+    if not tg_is_enabled():
+        return False
+    performer, title = item.get("performer") or "", item.get("title") or ""
+    if not (performer and title):
+        return False
+    query = clean_search_query(f"{performer} {title}")
+    try:
+        found = await tg_find_and_download(query, item, TELEGRAM_UPLOAD_LIMIT)
+    except Exception as e:
+        log.warning("Telegram zaxirasi xatosi: %s", e)
+        return False
+    if not found:
+        return False
+    path, meta = found
+    try:
+        path, ext = await ensure_mp3_or_m4a(path, os.path.splitext(path)[1].lstrip(".").lower())
+        await deliver_audio(chat_id, item, path, meta, ext)
+        return True
+    finally:
+        await asyncio.to_thread(shutil.rmtree, os.path.dirname(path), True)
+
+
 async def send_track_to_user(chat_id: int, item: dict, fallback_candidates: list[dict] | None = None) -> None:
     source_id = item["source_id"]
     if await send_cached_track(chat_id, source_id):
@@ -1437,6 +1653,10 @@ async def send_track_to_user(chat_id: int, item: dict, fallback_candidates: list
                 except Exception as alt_err:
                     log.warning("Zaxira variant ham yuklanmadi (%s): %s", alt["url"], alt_err)
                     continue
+
+            # 3-BOSQICH: Telegram kanallari (userbot). Xato bo'lsa AudioError bilan yakunlanadi.
+            if await try_telegram_source(chat_id, item):
+                return
 
             raise AudioError(
                 "Bu qo'shiqni hozir yuklab bo'lmadi (YouTube cheklovi) va uning boshqa manbadagi aynan shu "
@@ -1829,6 +2049,9 @@ async def cb_audio_fx(callback: CallbackQuery):
 # ==================== ADMIN VA STATISTIKA HANDLERLARI ====================
 @dp.message(Command("stat", "stats"))
 async def cmd_stat(message: Message):
+    # [TUZATISH] Statistika faqat adminga: boshqalarga bot jim turadi
+    if not ADMIN_ID or message.from_user.id != ADMIN_ID:
+        return
     st = await asyncio.to_thread(get_stats)
     text = (
         "📊 <b>Bot Statistikasi:</b>\n\n"
@@ -2031,17 +2254,29 @@ async def main():
     me = await bot.get_me()
     BOT_USERNAME, BOT_ID = me.username, me.id
 
-    await bot.set_my_commands([
+    # [TUZATISH] Oddiy menyuda /stat yo'q; faqat admin chatida ko'rinadi
+    public_commands = [
         BotCommand(command="start", description="🚀 Boshlash"),
         BotCommand(command="my", description="❤️ Pleylistim"),
         BotCommand(command="top", description="🔥 Top musiqalar"),
-        BotCommand(command="stat", description="📊 Statistika"),
-    ])
+    ]
+    await bot.set_my_commands(public_commands)
+    if ADMIN_ID:
+        try:
+            await bot.set_my_commands(
+                public_commands + [BotCommand(command="stat", description="📊 Statistika")],
+                scope=BotCommandScopeChat(chat_id=ADMIN_ID),
+            )
+        except Exception as e:
+            log.warning("Admin menyusini sozlab bo'lmadi (admin botga /start bosganmi?): %s", e)
+
+    await tg_start()  # sozlanmagan bo'lsa jimgina o'chiq qoladi
     await bot.delete_webhook(drop_pending_updates=DROP_PENDING)
     log.info("Bot ishga tushdi: @%s (FFmpeg=%s, FFprobe=%s)", BOT_USERNAME, bool(FFMPEG_PATH), bool(FFPROBE_PATH))
     try:
         await dp.start_polling(bot)
     finally:
+        await tg_stop()
         HEAVY_POOL.shutdown(wait=False, cancel_futures=True)
 
 
