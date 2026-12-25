@@ -656,17 +656,20 @@ def parse_artist_title(raw_title: str, uploader: str = "") -> tuple[str, str]:
     return (clean_up or "Ijrochi").strip(), clean or (raw_title or "Qo'shiq")
 
 
+def has_cookies() -> bool:
+    return bool(COOKIES_FILE) and os.path.isfile(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0
+
+
 def build_ydl_opts(use_cookies: bool = True, **extra) -> dict:
     # MUHIM: Global User-Agent berilmaydi, aks holda YouTube/SoundCloud mobil clientlari buziladi!
     opts = {
         "quiet": True,
-        "no_warnings": True,
+        "no_warnings": False,  # [TUZATISH] Deno/JS runtime ogohlantirishlari logda ko'rinsin
         "socket_timeout": 20,
         "retries": 2,
         "geo_bypass": True,
-        "nocheckcertificate": True,
     }
-    if use_cookies and COOKIES_FILE and os.path.isfile(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0:
+    if use_cookies and has_cookies():
         opts["cookiefile"] = COOKIES_FILE
     opts.update(extra)
     return opts
@@ -911,33 +914,28 @@ def download_media_sync(url: str, outdir: str, is_short: bool = False) -> tuple[
     if not yt_dl_health.available():
         raise SourceBlocked("YouTube hozir yuklab bermayapti.")
 
-    # YouTube uchun bir nechta usulni ketma-ket sinab ko'ramiz
-    attempts = [
-        (False, ["android_vr", "ios", "mweb"]),
-        (True, None),
-        (False, ["ios", "android", "web"]),
-    ]
-    last_err = None
-    saw_block = False
-    for use_cookies, clients in attempts:
+    # [TUZATISH] Avval cookies bilan (yt-dlp o'zi mos clientni tanlaydi), keyin cookies'siz
+    attempts = [True, False] if has_cookies() else [False]
+    first_err: Exception | None = None
+    for use_cookies in attempts:
+        for f in os.listdir(outdir):
+            try:
+                os.remove(os.path.join(outdir, f))
+            except OSError:
+                pass
         try:
-            for f in os.listdir(outdir):
-                try:
-                    os.remove(os.path.join(outdir, f))
-                except OSError:
-                    pass
-            result = _try_download_once(url, outdir, is_short=is_short, use_cookies=use_cookies, client_list=clients)
+            result = _try_download_once(url, outdir, is_short=is_short, use_cookies=use_cookies)
             yt_dl_health.ok()
             return result
         except AudioTooLong:
             raise
         except Exception as e:
-            last_err = e
-            saw_block = saw_block or is_block_error(e)
-            log.info("YouTube urinishi bajarilmadi (cookies=%s, clients=%s): %s", use_cookies, clients, e)
-    if saw_block:
+            first_err = first_err or e
+            log.info("YouTube urinishi bajarilmadi (cookies=%s): %s", use_cookies, e)
+    # Faqat asosiy (birinchi) urinish bloklangan bo'lsa YouTube vaqtincha o'chiriladi
+    if first_err is not None and is_block_error(first_err):
         yt_dl_health.fail()
-    raise last_err or AudioError("YouTube orqali yuklab bo'lmadi.")
+    raise first_err or AudioError("YouTube orqali yuklab bo'lmadi.")
 
 
 async def run_ffmpeg(args: list[str], timeout: float, want_stderr: bool = False) -> tuple[int, str]:
@@ -1785,6 +1783,18 @@ async def process_short_video_link(message: Message, item: dict) -> None:
         await process_music_query(message, search_q)
 
 
+def youtube_meta_sync(url: str) -> tuple[str, str] | None:
+    """[TUZATISH] YouTube havolasidan (ijrochi, nom) oladi: video yuklanmasa ham zaxira manbalarda qidirish uchun."""
+    api = "https://www.youtube.com/oembed?format=json&url=" + urllib.parse.quote(url, safe="")
+    try:
+        with urllib.request.urlopen(api, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return parse_artist_title(data["title"], data.get("author_name") or "")
+    except Exception as e:
+        log.info("YouTube nomini olib bo'lmadi: %s", e)
+        return None
+
+
 async def process_link(message: Message, url: str) -> None:
     chat_id = message.chat.id
     host = (urllib.parse.urlparse(url).hostname or "").lower()
@@ -1795,6 +1805,10 @@ async def process_link(message: Message, url: str) -> None:
     is_short = is_short_video_url(url)
     source_id = "url_" + hashlib.sha1(url.encode("utf-8")).hexdigest()[:16]
     item = {"source_id": source_id, "title": None, "performer": None, "duration": 0, "url": url}
+    if not is_short and host_in(host, ("youtube.com", "youtu.be")):
+        meta = await asyncio.to_thread(youtube_meta_sync, url)
+        if meta:
+            item["performer"], item["title"] = meta
 
     try:
         if is_short:
@@ -2270,6 +2284,7 @@ async def main():
         except Exception as e:
             log.warning("Admin menyusini sozlab bo'lmadi (admin botga /start bosganmi?): %s", e)
 
+    log.info("Tekshiruv: yt-dlp=%s, deno=%s, cookies=%s", yt_dlp.version.__version__, shutil.which("deno"), has_cookies())
     await tg_start()  # sozlanmagan bo'lsa jimgina o'chiq qoladi
     await bot.delete_webhook(drop_pending_updates=DROP_PENDING)
     log.info("Bot ishga tushdi: @%s (FFmpeg=%s, FFprobe=%s)", BOT_USERNAME, bool(FFMPEG_PATH), bool(FFPROBE_PATH))

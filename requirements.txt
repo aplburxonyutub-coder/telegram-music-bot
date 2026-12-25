@@ -1,5 +1,7 @@
 aiogram>=3.13.0
-yt-dlp>=2026.2.0
+yt-dlp[default]>=2026.2.0
+deno>=2.3
 python-dotenv>=1.0.1
 shazamio>=0.7.0
 google-genai>=1.0.0
+telethon
